@@ -26,6 +26,65 @@ _STYLE_MAP = (
     else "applymap"
 )
 
+# Limite de segurança: acima disso não tentamos mais colorir a tabela na tela
+# (o navegador travaria), mas os dados continuam sendo exibidos e exportados
+# normalmente — só perdem a cor verde/vermelha na visualização em tela.
+_STYLER_HARD_CAP = 5_000_000
+
+# Limite de linhas de uma planilha Excel (regra do próprio formato .xlsx)
+_EXCEL_MAX_ROWS = 1_048_576
+
+
+def _friendly_error(exc: Exception, contexto: str = "") -> tuple[str, str]:
+    """
+    Traduz uma exceção técnica em (título, mensagem) compreensíveis.
+    Sempre loga o erro técnico completo para investigação, mesmo quando
+    a mensagem mostrada ao usuário é simplificada.
+    """
+    logger.exception("Erro capturado%s", f" ({contexto})" if contexto else "")
+
+    texto = str(exc)
+
+    if isinstance(exc, MemoryError) or "memory" in texto.lower():
+        return (
+            "🧠 Planilha grande demais para a memória disponível",
+            "O servidor ficou sem memória ao processar esse volume de dados. "
+            "Tente dividir a planilha em partes menores, ou remova colunas que "
+            "não precisam ser comparadas antes de subir o arquivo.",
+        )
+
+    if "styler" in texto.lower() and "max_elements" in texto.lower():
+        return (
+            "🎨 Tabela grande demais para colorir na tela",
+            "Os dados foram processados normalmente, mas essa tabela tem células "
+            "demais para o navegador conseguir colorir linha por linha. "
+            "Use os filtros (Divergências/Válidos) para reduzir o que aparece na "
+            "tela, ou baixe o Excel — lá todas as linhas aparecem sem esse limite.",
+        )
+
+    if isinstance(exc, KeyError):
+        return (
+            "🔑 Coluna não encontrada",
+            f"Uma coluna esperada não foi encontrada nos dados ({texto}). "
+            "Confira se o nome da coluna-chave escolhida existe igual nas duas planilhas.",
+        )
+
+    if isinstance(exc, ValueError):
+        return ("⚠️ Não foi possível processar", texto)
+
+    return (
+        "❌ Ocorreu um erro inesperado",
+        f"{texto}\n\nSe o problema persistir, tente novamente com uma amostra "
+        "menor da planilha para identificar se é um dado específico causando o erro.",
+    )
+
+
+def _render_friendly_error(exc: Exception, contexto: str = "") -> None:
+    titulo, mensagem = _friendly_error(exc, contexto)
+    st.error(f"**{titulo}**\n\n{mensagem}")
+    with st.expander("🔧 Detalhes técnicos (para suporte)"):
+        st.code(f"{type(exc).__name__}: {exc}", language="text")
+
 # ── Page config ───────────────────────────────────────────────────────────────
 st.set_page_config(
     page_title="Validador de Migração | DataOps",
@@ -93,8 +152,8 @@ def main():
     try:
         df_origem  = _load_dataframe(origem_file)
         df_sistema = _load_dataframe(sistema_file)
-    except ValueError as exc:
-        st.error(f"❌ Erro ao ler arquivo: {exc}")
+    except Exception as exc:
+        _render_friendly_error(exc, contexto="leitura de arquivo")
         return
 
     _render_file_summary(df_origem, df_sistema)
@@ -116,7 +175,7 @@ def main():
     _render_id_alerts(df_origem, df_sistema, col_key, origem_file, sistema_file)
 
     st.divider()
-    if st.button("🚀 Validar Migração", type="primary", use_container_width=True):
+    if st.button("🚀 Validar Migração", type="primary", width="stretch"):
         _run_validation(df_origem, df_sistema, col_key, common_cols)
 
     if _SESSION_RESULT in st.session_state:
@@ -239,7 +298,7 @@ def _render_welcome():
             data=orig_bytes,
             file_name="exemplo_origem.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            use_container_width=True,
+            width="stretch",
         )
     with col2:
         _, sist_bytes = _get_sample_bytes()
@@ -248,7 +307,7 @@ def _render_welcome():
             data=sist_bytes,
             file_name="exemplo_sistema.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            use_container_width=True,
+            width="stretch",
         )
     st.caption("💡 Dica: os arquivos de exemplo já têm divergências propositais para você explorar o sistema.")
 
@@ -419,8 +478,7 @@ def _run_validation(df_origem, df_sistema, col_key, common_cols):
 
     except Exception as exc:
         progress_bar.empty()
-        st.error(f"❌ Erro durante a validação: {exc}")
-        logger.exception("Validation failed")
+        _render_friendly_error(exc, contexto="validação")
 
 
 # ── Dashboard ─────────────────────────────────────────────────────────────────
@@ -484,7 +542,7 @@ def _render_column_stats(result_df: pd.DataFrame):
         except AttributeError:
             styled = col_df.style.applymap(_style_pct, subset=["% Sucesso"])
 
-        st.dataframe(styled, hide_index=True, use_container_width=True)
+        st.dataframe(styled, hide_index=True, width="stretch")
 
 
 # ── Results table ─────────────────────────────────────────────────────────────
@@ -521,8 +579,33 @@ def _render_results_table(result_df: pd.DataFrame):
             return "background-color:#f38ba8;color:#1e1e2e;font-weight:bold"
         return ""
 
-    styled = getattr(display_styled.style, _STYLE_MAP)(_color_check, subset=check_cols)
-    st.dataframe(styled, use_container_width=True, height=440)
+    # Pandas Styler tem um limite de células para evitar travar o navegador em
+    # tabelas gigantes. Planilhas reais de migração costumam ultrapassar o
+    # padrão (262.144), então ajustamos o limite dinamicamente ao tamanho real,
+    # aceitando o máximo possível — só desistimos de colorir (não de mostrar
+    # os dados) acima de um teto de segurança para não travar o navegador.
+    n_cells = display_styled.shape[0] * display_styled.shape[1]
+
+    if n_cells > _STYLER_HARD_CAP:
+        st.info(
+            f"ℹ️ Essa tabela tem {n_cells:,} células — grande demais para colorir "
+            "linha por linha na tela sem travar o navegador. Os dados abaixo estão "
+            "completos e corretos, só sem o destaque verde/vermelho. No Excel "
+            "exportado a coloração aparece normalmente."
+        )
+        st.dataframe(display_styled, width="stretch", height=440)
+        return
+
+    current_limit = pd.get_option("styler.render.max_elements")
+    if n_cells > current_limit:
+        pd.set_option("styler.render.max_elements", n_cells + 1)
+
+    try:
+        styled = getattr(display_styled.style, _STYLE_MAP)(_color_check, subset=check_cols)
+        st.dataframe(styled, width="stretch", height=440)
+    except Exception as exc:
+        _render_friendly_error(exc, contexto="exibição da tabela")
+        st.dataframe(display_styled, width="stretch", height=440)
 
 
 # ── Download section (exports cached until next validation run) ───────────────
@@ -531,15 +614,29 @@ def _render_download_section(result_df: pd.DataFrame, stats: dict):
     st.divider()
     st.subheader("📥 Exportar Resultados")
 
+    if len(result_df) > _EXCEL_MAX_ROWS:
+        st.error(
+            f"**📄 Resultado grande demais para o formato Excel**\n\n"
+            f"Essa validação tem {len(result_df):,} linhas, e o formato .xlsx "
+            f"aceita no máximo {_EXCEL_MAX_ROWS:,} linhas por aba — é um limite "
+            "do próprio formato Excel, não do validador. Filtre para exportar "
+            "só as divergências, ou divida a planilha original em partes menores."
+        )
+        return
+
     if _SESSION_EXPORTS not in st.session_state:
-        exporter = ExcelExporter()
-        div_df   = _filter_divergences(result_df)
-        with st.spinner("📊 Gerando relatórios Excel..."):
-            st.session_state[_SESSION_EXPORTS] = {
-                "full":    exporter.export_full(result_df, stats),
-                "div":     exporter.export_divergences(div_df, stats) if len(div_df) > 0 else None,
-                "has_div": len(div_df) > 0,
-            }
+        try:
+            exporter = ExcelExporter()
+            div_df   = _filter_divergences(result_df)
+            with st.spinner("📊 Gerando relatórios Excel..."):
+                st.session_state[_SESSION_EXPORTS] = {
+                    "full":    exporter.export_full(result_df, stats),
+                    "div":     exporter.export_divergences(div_df, stats) if len(div_df) > 0 else None,
+                    "has_div": len(div_df) > 0,
+                }
+        except Exception as exc:
+            _render_friendly_error(exc, contexto="geração do Excel")
+            return
 
     cache = st.session_state[_SESSION_EXPORTS]
     ts    = _timestamp()
@@ -551,7 +648,7 @@ def _render_download_section(result_df: pd.DataFrame, stats: dict):
             data=cache["full"],
             file_name=f"validacao_completa_{ts}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            use_container_width=True,
+            width="stretch",
             type="primary",
         )
         st.caption("Contém 3 abas: Resumo, Validação Completa e Divergências.")
@@ -563,7 +660,7 @@ def _render_download_section(result_df: pd.DataFrame, stats: dict):
                 data=cache["div"],
                 file_name=f"divergencias_{ts}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                use_container_width=True,
+                width="stretch",
             )
             st.caption("Contém apenas as linhas com ao menos um campo divergente.")
         else:
@@ -575,4 +672,7 @@ def _timestamp() -> str:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as exc:
+        _render_friendly_error(exc, contexto="execução geral do app")
